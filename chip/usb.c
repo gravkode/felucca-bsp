@@ -227,8 +227,22 @@
 #else
 #define UA_MC 0
 #endif
-#if UA_MC && (FELUCCA_UAC_24 || FELUCCA_UAC_HOST_CLOCK)
-#error "FELUCCA_UAC_24 and FELUCCA_UAC_HOST_CLOCK with more than 2 channels: FELUCCA_UAC_CAPTURE 1"
+#if UA_MC && FELUCCA_UAC_24
+#error "FELUCCA_UAC_24 with more than 2 channels: FELUCCA_UAC_CAPTURE 1"
+#endif
+/* UA_MC_HC: FELUCCA_UAC_CH 4..10 with FELUCCA_UAC_HOST_CLOCK (Terykons' MULTI): every channel the app's, the master's
+ * on 1 and 2 too (uac_ch_frame gives channel 1 on: the app chooses its level), into a block of their own (ua_mblk, at
+ * the I2S's clock); after the render uac_mc_job resamples the block to the USB frames' 44.1 kHz into the ring (an 8-tap
+ * fractional delay, its step steered by the ring's fill), in RAM and calling nothing in the flash, so it may run on
+ * the second core while the first goes on (the caller's uac_mc_push; the next render waits for it first). The
+ * packets carry the strict 44.1 pattern on a synchronous endpoint: a computer records on its own clock, whatever it
+ * plays through (an asynchronous input on the FM-1's ~450 ppm faster clock: Ableton broke its recordings every few
+ * seconds playing through another device). The capture input's own resampler (uac_hc_*, 16 taps in the audio
+ * interrupt: too much at 10 channels) is not built. FELUCCA_UAC_SAW=1 (a bench build): sawtooths on channels 3..N
+ * instead of the app's, each frame's value its own, so a recording shows every frame lost or repeated */
+#define UA_MC_HC (UA_MC && FELUCCA_UAC_HOST_CLOCK)
+#ifndef FELUCCA_UAC_SAW
+#define FELUCCA_UAC_SAW 0
 #endif
 #ifndef FELUCCA_UAC_MEM
 #define FELUCCA_UAC_MEM 0
@@ -437,6 +451,8 @@ _Static_assert(UA_HI48 + UA_REND48 + UA_MAXF < UA_N, "the ring holds the band, a
 #undef UA_N
 #ifdef FELUCCA_UAC_RING_FRAMES
 #define UA_N ((uint32_t)FELUCCA_UAC_RING_FRAMES)
+#elif UA_MC_HC
+#define UA_N 640u                /* (the job lands a render's frames when it ends; the fill is kept near UA_MC_TGT) */
 #else
 #define UA_N ((UA_HI + HALF_FRAMES + UA_MAXF) / HALF_FRAMES * HALF_FRAMES + HALF_FRAMES)
 #endif
@@ -651,7 +667,7 @@ static struct {
 #endif
 } rs;
 #endif
-#if FELUCCA_UAC_HOST_CLOCK
+#if FELUCCA_UAC_HOST_CLOCK && !UA_MC
 /* The input on the computer's clock (FELUCCA_UAC_HOST_CLOCK). The ring holds frames at the host's 44.1 kHz, so
  * every packet is the 44.1 pattern and nothing else: the endpoint is synchronous (UAC1 / USB 2.0 5.12.4.1: its
  * rate follows SOF). uac_tap resamples each block from the I2S's clock: step, the I2S frames an output frame
@@ -2795,7 +2811,7 @@ static __attribute__((unused)) void usb_msc_switch(uint32_t on)
 
 #if FELUCCA_UAC
 /* ---- the audio input: audio.c produces (render start, then each block), TIMER5 consumes ---- */
-#if FELUCCA_UAC_HOST_CLOCK
+#if FELUCCA_UAC_HOST_CLOCK && !UA_MC
 static void uac_hc_prime(uint32_t fill)                 /* the stream (re)starts: silence in, the learned ratio */
 {
     uint32_t c, i;
@@ -2840,6 +2856,234 @@ static void uac_hc_steer(uint32_t fill)
 #endif
 
 #if UA_MC
+#if UA_MC_HC
+/* UA_MC_HC (above): the render's frames, every channel the app's, in ua_mblk; uac_mc_job resamples them into the ring */
+#define UA_MC_TGT 320u           /* the fill a render's start is steered to (~7 ms): a render may take its whole time */
+_Static_assert(UA_MC_TGT + 32u + HALF_FRAMES + HALF_FRAMES / 64u + 4u <= UA_N, "the ring holds its fill and a render");
+#ifdef FM1_T4_CNT                /* (the device: fm1_time.h) */
+#define UAC_SYNC() __asm__ volatile("csync" ::: "memory")   /* between the cores (they share the caches: fm1_cpu1.h) */
+#define UAC_RAMDATA __attribute__((section(".data.uac_fir")))
+#define UAC_T() FM1_T4_CNT       /* (the register itself: readable from RAM code) */
+#define UAC_TPU FM1_TICKS_PER_US
+#else
+#define UAC_SYNC() RING_PUBLISH()   /* one core (the host): the compiler's barrier */
+#define UAC_RAMDATA
+#define UAC_T() 0u
+#define UAC_TPU 1u
+#endif
+#ifndef UAC_RAMFN
+#define UAC_RAMFN __attribute__((section(".ram_text"), noinline, used))
+#endif
+static int16_t ua_mblk[HALF_FRAMES][UAC_NCH] __attribute__((aligned(32)));   /* a render's frames (uac_ch_frame) */
+#define RM_TAPS 8
+#define RM_HALF (RM_TAPS / 2)
+#define RM_PH 32
+#define RM_STEP 4296685970LL     /* 2^32 x 44117.647 / 44100: input frames per output frame, Q32 */
+/* the job's state (uac_mc_job: the second core's, maybe), on cache lines of its own; fill and the ring's indices are
+ * the first core's (uac_render_start, the packets), published with UAC_SYNC */
+static struct {
+    uint32_t wp;                 /* the producer's slot in ua_ring (ua_w modulo UA_N) */
+    int64_t rel;                 /* Q32: the next output frame's place, from the newest input frame (<= 0) */
+    uint32_t at;                 /* input frames kept (h's next slot: at & 15) */
+    float err;                   /* the fill at a render's start, its distance from UA_MC_TGT, smoothed (frames) */
+    float integ;                 /* the steering's integral: the crystals' difference, learnt (Q16 of step) */
+    uint32_t fill;               /* the fill as this render started (uac_render_start) */
+    uint32_t overruns;           /* blocks dropped: nobody read */
+    uint32_t us;                 /* the last job's time, us */
+    int16_t h[UAC_NCH][32];      /* each channel's last 16 input samples, twice (at j and j + 16): a window of RM_TAPS
+                                  * from any of them is in one piece, read in order */
+#if FELUCCA_UAC_SAW
+    uint8_t saw[UAC_NCH - 2u];   /* (bench: each of channels 3..N its sawtooth's phase) */
+#endif
+} rm __attribute__((aligned(32)));
+/* an 8-tap fractional delay: a sinc under a Kaiser window (beta 6), RM_PH + 1 phases (the delay 0 .. 1 frame) with the
+ * coefficients interpolated between them, each row summing to 1 (Q14); tap m weighs input frame (left point - 3 + m).
+ * Its error stays 68 dB under a sine at 1 kHz, 61 at 5, 56 at 10; at 15 kHz the gain dips up to 1 dB as the delay
+ * sweeps. In RAM, placed there by name (never written, the compiler would make it a constant in the flash, which the
+ * job must not read: the main loop may have the flash off under it) */
+static UAC_RAMDATA int16_t RM_FIR[RM_PH + 1][RM_TAPS] = {
+    {0, 0, 0, 16384, 0, 0, 0, 0},
+    {-26, 119, -412, 16356, 448, -128, 29, -2},
+    {-50, 227, -787, 16271, 932, -266, 62, -5},
+    {-69, 324, -1124, 16127, 1449, -412, 97, -8},
+    {-86, 410, -1423, 15927, 1998, -564, 135, -13},
+    {-100, 485, -1684, 15670, 2577, -723, 176, -17},
+    {-111, 548, -1908, 15364, 3182, -886, 218, -23},
+    {-119, 600, -2094, 15003, 3812, -1051, 262, -29},
+    {-124, 641, -2244, 14593, 4463, -1218, 308, -35},
+    {-127, 672, -2360, 14141, 5131, -1383, 353, -43},
+    {-128, 692, -2442, 13644, 5814, -1545, 399, -50},
+    {-127, 703, -2492, 13110, 6507, -1703, 445, -59},
+    {-124, 705, -2512, 12539, 7207, -1853, 489, -67},
+    {-120, 699, -2505, 11939, 7909, -1994, 531, -75},
+    {-114, 685, -2471, 11310, 8610, -2122, 570, -84},
+    {-108, 664, -2414, 10660, 9305, -2237, 606, -92},
+    {-100, 638, -2335, 9989, 9989, -2335, 638, -100},
+    {-92, 606, -2237, 9305, 10660, -2414, 664, -108},
+    {-84, 570, -2122, 8610, 11310, -2471, 685, -114},
+    {-75, 531, -1994, 7909, 11939, -2505, 699, -120},
+    {-67, 489, -1853, 7207, 12539, -2512, 705, -124},
+    {-59, 445, -1703, 6507, 13110, -2492, 703, -127},
+    {-50, 399, -1545, 5814, 13644, -2442, 692, -128},
+    {-43, 353, -1383, 5131, 14141, -2360, 672, -127},
+    {-35, 308, -1218, 4463, 14593, -2244, 641, -124},
+    {-29, 262, -1051, 3812, 15003, -2094, 600, -119},
+    {-23, 218, -886, 3182, 15364, -1908, 548, -111},
+    {-17, 176, -723, 2577, 15670, -1684, 485, -100},
+    {-13, 135, -564, 1998, 15927, -1423, 410, -86},
+    {-8, 97, -412, 1449, 16127, -1124, 324, -69},
+    {-5, 62, -266, 932, 16271, -787, 227, -50},
+    {-2, 29, -128, 448, 16356, -412, 119, -26},
+    {0, 0, 0, 0, 16384, 0, 0, 0},
+};
+#if FELUCCA_UAC_SAW
+/* bench: on channel 3 + c a sawtooth of UA_SAW_P[c] frames (about (c + 3) x 100 Hz, -18 dBFS), made per frame sent
+ * (not resampled), phase q being q x UA_SAW_S - 4096: a value for each frame; in RAM (not const): the job's */
+static UAC_RAMDATA uint8_t UA_SAW_P[8] = {147, 110, 88, 74, 63, 55, 49, 44};
+static UAC_RAMDATA uint8_t UA_SAW_S[8] = {55, 74, 93, 110, 130, 148, 167, 186};
+#endif
+
+/* the stream (re)primed (the first core, no job out): silence ahead, the resampler from it */
+static void uac_mc_prime(void)
+{
+    uint32_t i, c, r = ua_r, k = r % UA_N;
+    for (i = 0; i < UA_MC_TGT; i++, k = k + 1u == UA_N ? 0u : k + 1u)
+        for (c = 0; c < UAC_NCH; c++)
+            ua_ring[k][c] = 0;
+    rm.wp = k;
+    rm.rel = 0;
+    rm.at = 0;
+    rm.err = rm.integ = 0.0f;
+    for (c = 0; c < UAC_NCH; c++)
+        for (i = 0; i < 32u; i++)
+            rm.h[c][i] = 0;
+    UAC_SYNC();
+    ua_w = ua_add(r, UA_MC_TGT);
+    UAC_SYNC();
+}
+
+/* the render's n frames (ua_mblk) into the ring at the USB frames' rate. In RAM, calling and loading nothing in the
+ * flash (the indices' arithmetic written out: ua_add and ua_fill may be functions in the flash). All channels alike: in
+ * time with each other; a channel silent through the block and its history is passed as silence, unfiltered. Four
+ * frames of latency (~0.1 ms) */
+static UAC_RAMFN void uac_mc_job(uint32_t n)
+{
+    const uint32_t t0 = UAC_T();
+    uint32_t w, r, fill, wp = rm.wp, k = 0, i, c, sil = 0;
+    int64_t step;
+    float adj;
+    UAC_SYNC();                                         /* (the first core's: the indices, the fill it measured) */
+    w = ua_w;
+    r = ua_r;
+    fill = w >= r ? w - r : w + UA_WRAP - r;
+    if (UA_N - fill < n + n / 64u + 4u) {               /* nobody reads: drop the block */
+        rm.overruns++;
+        return;
+    }
+    /* the fill at a render's start jitters by up to a packet and more (the renders and the packets are not in step):
+     * averaged over ~500 renders (3 s); a gentle proportional part and an integral one, which learns the crystals'
+     * steady difference, so the step barely moves from one render to the next and the fill settles at UA_MC_TGT */
+    rm.err += ((float)rm.fill - (float)UA_MC_TGT - rm.err) * 0.002f;
+    rm.integ += rm.err * 0.0002f;
+    rm.integ = rm.integ > 400.0f ? 400.0f : rm.integ < -400.0f ? -400.0f : rm.integ;
+    adj = rm.err * 0.25f + rm.integ;
+    adj = adj > 400.0f ? 400.0f : adj < -400.0f ? -400.0f : adj;
+    step = RM_STEP + (int64_t)(int32_t)(adj * 65536.0f);   /* (Q32: no step in the step) */
+    for (c = 0; c < UAC_NCH; c++) {                     /* a channel silent through the block and its history: no filter */
+        uint32_t nz = 0;
+        for (i = 0; i < n; i++)
+            nz |= (uint16_t)ua_mblk[i][c];
+        for (i = 0; i < 16u; i++)
+            nz |= (uint16_t)rm.h[c][i];
+        if (!nz)
+            sil |= 1u << c;
+    }
+    for (i = 0; i < n; i++) {
+        const uint32_t j = rm.at & 15u;                 /* input frame i into the history (twice) */
+        const int16_t *in = ua_mblk[i];
+        for (c = 0; c < UAC_NCH; c++)
+            rm.h[c][j] = rm.h[c][j + 16u] = in[c];
+        rm.at++;
+        rm.rel -= (int64_t)1 << 32;
+        while ((int32_t)(rm.rel >> 32) <= -RM_HALF) {   /* an output frame: its RM_TAPS input frames are in */
+            const uint32_t fr = (uint32_t)rm.rel, p = fr >> 27;
+            const int32_t t = (int32_t)((fr >> 12) & 0x7FFFu);   /* Q15: from phase p to p + 1 */
+            const uint32_t first = (rm.at - 1u + (uint32_t)((int32_t)(rm.rel >> 32) - (RM_HALF - 1))) & 15u;   /* (its oldest) */
+            const int16_t *f0 = RM_FIR[p], *f1 = RM_FIR[p + 1u];
+            /* the coefficients in registers for every channel; the taps written out (no loop to count: on this core
+             * each instruction counts, ~3 cycles) */
+#define RM_CO(m) const int32_t c##m = f0[m] + (((f1[m] - f0[m]) * t) >> 15)
+            RM_CO(0); RM_CO(1); RM_CO(2); RM_CO(3); RM_CO(4); RM_CO(5); RM_CO(6); RM_CO(7);
+#undef RM_CO
+            int16_t *o = ua_ring[wp];
+            _Static_assert(RM_TAPS == 8, "the taps written out");
+            for (c = 0; c < UAC_NCH; c++) {             /* a channel at a time: one sum, its window in order */
+                const int16_t *x = &rm.h[c][first];     /* (16 x 14 bits in 32: |sum| < 1.4 x 2^29) */
+                int32_t a;
+                if (sil & (1u << c)) {
+                    o[c] = 0;
+                    continue;
+                }
+                a = (1 << 13) + c0 * x[0] + c1 * x[1] + c2 * x[2] + c3 * x[3] + c4 * x[4] + c5 * x[5] + c6 * x[6] +
+                    c7 * x[7];
+                a >>= 14;
+                o[c] = (int16_t)(a > 32767 ? 32767 : a < -32768 ? -32768 : a);
+            }
+#if FELUCCA_UAC_SAW
+            for (c = 0; c < UAC_NCH - 2u; c++) {
+                const uint32_t q = rm.saw[c];
+                o[2u + c] = (int16_t)(uint16_t)(q * UA_SAW_S[c] - 4096u);
+                rm.saw[c] = (uint8_t)(q + 1u == UA_SAW_P[c] ? 0u : q + 1u);
+            }
+#endif
+            wp = wp + 1u == UA_N ? 0u : wp + 1u;
+            k++;
+            rm.rel += step;
+        }
+    }
+    rm.wp = wp;
+    UAC_SYNC();
+    ua_w = w + k >= UA_WRAP ? w + k - UA_WRAP : w + k;  /* (the frames before the index) */
+    UAC_SYNC();
+    rm.us = (UAC_T() - t0) / UAC_TPU;
+}
+
+/* audio ISR, before a half renders (the caller waited for the last half's job first): the stream primed once; the fill
+ * the job steers by; the block cleared for the app */
+static __attribute__((noinline)) void uac_render_start(void)
+{
+    uint32_t i, c;
+    uac.feed = uac.alt && usb.config && uac.flowing;
+    if (!uac.feed) {
+        uac.go = 0;
+        return;
+    }
+    if (!uac.go) {                                      /* (re)start: silence ahead, then this render */
+        uac_mc_prime();
+        uac.go = 1;
+    }
+    UAC_SYNC();
+    rm.fill = ua_fill(ua_w, ua_r);
+    for (i = 0; i < HALF_FRAMES; i++)
+        for (c = 0; c < UAC_NCH; c++)
+            ua_mblk[i][c] = 0;
+}
+
+/* every channel of the frame off frames into the render's block (1 and 2 the master's, the app's to give), the frames
+ * after it one after another to the block's end (*run); NULL when this render does not feed the ring */
+static int16_t *uac_ch_frame(uint32_t off, uint32_t *run)
+{
+    if (!uac.feed || off >= HALF_FRAMES) {
+        *run = 0;
+        return 0;
+    }
+    *run = HALF_FRAMES - off;
+    return ua_mblk[off];
+}
+/* the job's numbers (a log line, a test): its last time (us), the blocks it dropped */
+static __attribute__((unused)) uint32_t uac_mc_us(void) { return rm.us; }
+static __attribute__((unused)) uint32_t uac_mc_overruns(void) { return rm.overruns; }
+#else
 static void ua_clear_app(uint32_t w, uint32_t n)        /* the app's channels of n frames from w: silence */
 {
     uint32_t i, c, k = w % UA_N;
@@ -2895,6 +3139,7 @@ static int16_t *uac_ch_frame(uint32_t off, uint32_t *run)
     *run = UA_N - s;
     return &ua_ring[s][2];
 }
+#endif
 #define UAC_CH_STRIDE UAC_NCH                           /* int16s from one frame to the next */
 #else
 #if UA_IN_PLAIN
@@ -3112,7 +3357,7 @@ static __attribute__((noinline)) void uac_tap48(const int32_t *out, uint32_t n)
 #endif
 #endif
 
-#if FELUCCA_UAC_HOST_CLOCK
+#if FELUCCA_UAC_HOST_CLOCK && !UA_MC
 /* the filter at place pos (Q30 past frame w - 9) into hc.co: rows pos / 2^24 and the next, blended by the rest
  * (a row past UAC_HC_P / 2 is its mirror backwards), in single precision (the FPU: no 64-bit integer multiply in
  * this loop, docs/CPU.md). The place moves by step - HC_ONE an output frame, so within a row the blend moves by the
@@ -3207,7 +3452,13 @@ static __attribute__((noinline)) void uac_tap_hc(const int32_t *out, uint32_t n)
 
 /* audio ISR: one block, n frames of UA_CH samples side by side (2: L R), 24-bit as the I2S takes it (the master
  * output, or the caller's own channels); out 0: n frames of silence */
-#if UA_MC
+#if UA_MC_HC
+static __attribute__((noinline)) void uac_tap(const int32_t *out, uint32_t n)   /* (UA_MC_HC: the app gives the master too) */
+{
+    (void)out;
+    (void)n;
+}
+#elif UA_MC
 static __attribute__((noinline)) void uac_tap(const int32_t *out, uint32_t n)   /* audio ISR: one block, 24-bit as the I2S takes it */
 {
     uint32_t w = ua_w, i, k;
@@ -3411,13 +3662,25 @@ static uint32_t uac_size(void)
 static uint32_t uac_packet(uint32_t *dw)              /* as below, FELUCCA_UAC_CH samples a frame */
 {
     int16_t *d = (int16_t *)dw;
+#if UA_MC_HC
+    uint32_t n = 44u, r, fill, h, k, i, c;
+    uac.acc += (int32_t)UA_FRAC44;                      /* the strict 44.1 pattern: the job holds the fill */
+    if (uac.acc >= (int32_t)UA_ACC_ONE) {
+        uac.acc -= (int32_t)UA_ACC_ONE;
+        n++;
+    }
+#else
     uint32_t n = uac_size(), r, fill, h, k, i, c;
+#endif
     if (!uac.go) {
         for (i = 0; i < n * UAC_NCH; i++)
             d[i] = 0;
         return n;
     }
     r = ua_r;
+#if UA_MC_HC
+    UAC_SYNC();                                         /* (the job's index: the second core's, maybe) */
+#endif
     fill = ua_fill(ua_w, r);
     RING_PUBLISH();
     if (fill < uac.fill_lo)
@@ -3444,7 +3707,9 @@ static uint32_t uac_packet(uint32_t *dw)              /* as below, FELUCCA_UAC_C
     if (i < n) {                                        /* dry: hold the last frame, UA_HOLD more (above) */
         const int16_t *last = i ? d + (i - 1u) * UAC_NCH : ua_last;
         uac.underruns++;
+#if !UA_MC_HC
         uac.owe = UA_HOLD;
+#endif
         for (; i < n; i++)
             for (c = 0; c < UAC_NCH; c++)
                 d[i * UAC_NCH + c] = last[c];
