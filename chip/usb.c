@@ -451,6 +451,8 @@ _Static_assert(UA_HI48 + UA_REND48 + UA_MAXF < UA_N, "the ring holds the band, a
 #undef UA_N
 #ifdef FELUCCA_UAC_RING_FRAMES
 #define UA_N ((uint32_t)FELUCCA_UAC_RING_FRAMES)
+#elif UA_MC_HC && defined(FM1B_AUDIO_AHEAD) && FM1B_AUDIO_AHEAD
+#define UA_N 736u                /* (renders a block ahead may end late: a deeper fill, UA_MC_TGT) */
 #elif UA_MC_HC
 #define UA_N 640u                /* (the job lands a render's frames when it ends; the fill is kept near UA_MC_TGT) */
 #else
@@ -2910,7 +2912,11 @@ static void uac_hc_steer(uint32_t fill)
 #if UA_MC
 #if UA_MC_HC
 /* UA_MC_HC (above): the render's frames, every channel the app's, in ua_mblk; uac_mc_job resamples them into the ring */
+#if defined(FM1B_AUDIO_AHEAD) && FM1B_AUDIO_AHEAD
+#define UA_MC_TGT 440u           /* ~10 ms: a render up to half a block late, and the job after it */
+#else
 #define UA_MC_TGT 320u           /* the fill a render's start is steered to (~7 ms): a render may take its whole time */
+#endif
 _Static_assert(UA_MC_TGT + 32u + HALF_FRAMES + HALF_FRAMES / 64u + 4u <= UA_N, "the ring holds its fill and a render");
 #ifdef FM1_T4_CNT                /* (the device: fm1_time.h) */
 #define UAC_SYNC() __asm__ volatile("csync" ::: "memory")   /* between the cores (they share the caches: fm1_cpu1.h) */
