@@ -526,6 +526,7 @@ static struct {
     uint8_t queued;              /* a packet was queued since the stream (re)started */
     uint8_t feed;                /* this render feeds the ring (sampled when it starts) */
     uint8_t wait;                /* polls the queued packet has waited */
+    uint32_t sent_at;            /* when it was queued (FM1_T4_CNT; the device's, UA_MC) */
     uint8_t e0_rx;               /* SET_CUR sampling frequency: data stage pending */
     uint8_t lock;                /* uac_size's loop: 0 to start, 1 its first window, 2 with its reference phase */
     int8_t pend;                 /* the correction the last window asked for */
@@ -2932,7 +2933,10 @@ _Static_assert(UA_MC_TGT + 32u + HALF_FRAMES + HALF_FRAMES / 64u + 4u <= UA_N, "
 #ifndef UAC_RAMFN
 #define UAC_RAMFN __attribute__((section(".ram_text"), noinline, used))
 #endif
-static int16_t ua_mblk[HALF_FRAMES][UAC_NCH] __attribute__((aligned(32)));   /* a render's frames (uac_ch_frame) */
+#define RM_KEEP 16u              /* the last block's last frames, before this one's: the filter reads across */
+static int16_t ua_mall[RM_KEEP + HALF_FRAMES][UAC_NCH] __attribute__((aligned(32)));
+static int16_t (*const ua_mblk)[UAC_NCH] = ua_mall + RM_KEEP;   /* a render's frames (uac_ch_frame) */
+_Static_assert(RM_KEEP * UAC_NCH * 2u % 32u == 0u && UAC_NCH % 2u == 0u, "the block on a cache line, its channels in pairs");
 #define RM_TAPS 8
 #define RM_HALF (RM_TAPS / 2)
 #define RM_PH 32
@@ -2942,14 +2946,11 @@ static int16_t ua_mblk[HALF_FRAMES][UAC_NCH] __attribute__((aligned(32)));   /* 
 static struct {
     uint32_t wp;                 /* the producer's slot in ua_ring (ua_w modulo UA_N) */
     int64_t rel;                 /* Q32: the next output frame's place, from the newest input frame (<= 0) */
-    uint32_t at;                 /* input frames kept (h's next slot: at & 15) */
     float err;                   /* the fill at a render's start, its distance from UA_MC_TGT, smoothed (frames) */
     float integ;                 /* the steering's integral: the crystals' difference, learnt (Q16 of step) */
     uint32_t fill;               /* the fill as this render started (uac_render_start) */
     uint32_t overruns;           /* blocks dropped: nobody read */
     uint32_t us;                 /* the last job's time, us */
-    int16_t h[UAC_NCH][32];      /* each channel's last 16 input samples, twice (at j and j + 16): a window of RM_TAPS
-                                  * from any of them is in one piece, read in order */
 #if FELUCCA_UAC_SAW
     uint8_t saw[UAC_NCH - 2u];   /* (bench: each of channels 3..N its sawtooth's phase) */
 #endif
@@ -3010,11 +3011,10 @@ static void uac_mc_prime(void)
             ua_ring[k][c] = 0;
     rm.wp = k;
     rm.rel = 0;
-    rm.at = 0;
     rm.err = rm.integ = 0.0f;
-    for (c = 0; c < UAC_NCH; c++)
-        for (i = 0; i < 32u; i++)
-            rm.h[c][i] = 0;
+    for (i = 0; i < RM_KEEP; i++)
+        for (c = 0; c < UAC_NCH; c++)
+            ua_mall[i][c] = 0;
     UAC_SYNC();
     ua_w = ua_add(r, UA_MC_TGT);
     UAC_SYNC();
@@ -3028,7 +3028,7 @@ static UAC_RAMFN void uac_mc_job(uint32_t n)
 {
     const uint32_t t0 = UAC_T();
     uint32_t w, r, fill, wp = rm.wp, k = 0, i, c, sil = 0;
-    int64_t step;
+    int64_t step, rel;
     float adj;
     UAC_SYNC();                                         /* (the first core's: the indices, the fill it measured) */
     w = ua_w;
@@ -3047,57 +3047,56 @@ static UAC_RAMFN void uac_mc_job(uint32_t n)
     adj = rm.err * 0.25f + rm.integ;
     adj = adj > 400.0f ? 400.0f : adj < -400.0f ? -400.0f : adj;
     step = RM_STEP + (int64_t)(int32_t)(adj * 65536.0f);   /* (Q32: no step in the step) */
-    for (c = 0; c < UAC_NCH; c++) {                     /* a channel silent through the block and its history: no filter */
-        uint32_t nz = 0;
-        for (i = 0; i < n; i++)
-            nz |= (uint16_t)ua_mblk[i][c];
-        for (i = 0; i < 16u; i++)
-            nz |= (uint16_t)rm.h[c][i];
-        if (!nz)
-            sil |= 1u << c;
+    for (c = 0; c < UAC_NCH; c += 2u) {                 /* a channel silent through the block and what is kept: no filter */
+        const uint32_t *f = (const uint32_t *)(const void *)&ua_mall[0][c];
+        uint32_t nz = 0;                                /* (two channels a word) */
+        for (i = n + RM_KEEP; i; i--, f += UAC_NCH / 2u)
+            nz |= *f;
+        sil |= ((nz & 0xFFFFu) == 0u) << c | (nz >> 16 == 0u) << (c + 1u);
     }
-    for (i = 0; i < n; i++) {
-        const uint32_t j = rm.at & 15u;                 /* input frame i into the history (twice) */
-        const int16_t *in = ua_mblk[i];
-        for (c = 0; c < UAC_NCH; c++)
-            rm.h[c][j] = rm.h[c][j + 16u] = in[c];
-        rm.at++;
-        rm.rel -= (int64_t)1 << 32;
-        while ((int32_t)(rm.rel >> 32) <= -RM_HALF) {   /* an output frame: its RM_TAPS input frames are in */
-            const uint32_t fr = (uint32_t)rm.rel, p = fr >> 27;
-            const int32_t t = (int32_t)((fr >> 12) & 0x7FFFu);   /* Q15: from phase p to p + 1 */
-            const uint32_t first = (rm.at - 1u + (uint32_t)((int32_t)(rm.rel >> 32) - (RM_HALF - 1))) & 15u;   /* (its oldest) */
-            const int16_t *f0 = RM_FIR[p], *f1 = RM_FIR[p + 1u];
-            /* the coefficients in registers for every channel; the taps written out (no loop to count: on this core
-             * each instruction counts, ~3 cycles) */
+    rel = rm.rel - ((int64_t)n << 32);                  /* (from the block's last frame) */
+    for (; (int32_t)(rel >> 32) <= -RM_HALF; rel += step) {   /* an output frame, while its RM_TAPS input frames are in */
+        const uint32_t fr = (uint32_t)rel, p = fr >> 27;
+        const int32_t t = (int32_t)((fr >> 12) & 0x7FFFu);   /* Q15: from phase p to p + 1 */
+        const int16_t *x = ua_mall[RM_KEEP + n - 1u + (uint32_t)((int32_t)(rel >> 32) - (RM_HALF - 1))];   /* (its oldest) */
+        const int16_t *f0 = RM_FIR[p], *f1 = RM_FIR[p + 1u];
+        /* the coefficients in registers for every channel; the taps written out (no loop to count: on this core
+         * each instruction counts, ~2 cycles) */
 #define RM_CO(m) const int32_t c##m = f0[m] + (((f1[m] - f0[m]) * t) >> 15)
-            RM_CO(0); RM_CO(1); RM_CO(2); RM_CO(3); RM_CO(4); RM_CO(5); RM_CO(6); RM_CO(7);
+        RM_CO(0); RM_CO(1); RM_CO(2); RM_CO(3); RM_CO(4); RM_CO(5); RM_CO(6); RM_CO(7);
 #undef RM_CO
-            int16_t *o = ua_ring[wp];
-            _Static_assert(RM_TAPS == 8, "the taps written out");
-            for (c = 0; c < UAC_NCH; c++) {             /* a channel at a time: one sum, its window in order */
-                const int16_t *x = &rm.h[c][first];     /* (16 x 14 bits in 32: |sum| < 1.4 x 2^29) */
-                int32_t a;
-                if (sil & (1u << c)) {
-                    o[c] = 0;
-                    continue;
-                }
-                a = (1 << 13) + c0 * x[0] + c1 * x[1] + c2 * x[2] + c3 * x[3] + c4 * x[4] + c5 * x[5] + c6 * x[6] +
-                    c7 * x[7];
-                a >>= 14;
-                o[c] = (int16_t)(a > 32767 ? 32767 : a < -32768 ? -32768 : a);
+        int16_t *o = ua_ring[wp], *const end = o + UAC_NCH;
+        uint32_t mute = sil;
+        _Static_assert(RM_TAPS == 8, "the taps written out");
+        for (; o != end; x++, mute >>= 1) {             /* a channel at a time: one sum, its window in order */
+            int32_t a;                                  /* (16 x 14 bits in 32: |sum| < 1.4 x 2^29) */
+            if (mute & 1u) {
+                *o++ = 0;
+                continue;
             }
-#if FELUCCA_UAC_SAW
-            for (c = 0; c < UAC_NCH - 2u; c++) {
-                const uint32_t q = rm.saw[c];
-                o[2u + c] = (int16_t)(uint16_t)(q * UA_SAW_S[c] - 4096u);
-                rm.saw[c] = (uint8_t)(q + 1u == UA_SAW_P[c] ? 0u : q + 1u);
-            }
-#endif
-            wp = wp + 1u == UA_N ? 0u : wp + 1u;
-            k++;
-            rm.rel += step;
+#define RM_X(m) c##m * x[m * UAC_NCH]
+            a = (1 << 13) + RM_X(0) + RM_X(1) + RM_X(2) + RM_X(3) + RM_X(4) + RM_X(5) + RM_X(6) + RM_X(7);
+#undef RM_X
+            a >>= 14;
+            *o++ = (int16_t)(a > 32767 ? 32767 : a < -32768 ? -32768 : a);
         }
+#if FELUCCA_UAC_SAW
+        o -= UAC_NCH;
+        for (c = 0; c < UAC_NCH - 2u; c++) {
+            const uint32_t q = rm.saw[c];
+            o[2u + c] = (int16_t)(uint16_t)(q * UA_SAW_S[c] - 4096u);
+            rm.saw[c] = (uint8_t)(q + 1u == UA_SAW_P[c] ? 0u : q + 1u);
+        }
+#endif
+        wp = wp + 1u == UA_N ? 0u : wp + 1u;
+        k++;
+    }
+    rm.rel = rel;
+    {                                                   /* the last frames kept for the next block's first */
+        const uint32_t *f = (const uint32_t *)(const void *)ua_mall[n];
+        uint32_t *h = (uint32_t *)(void *)ua_mall[0];
+        for (i = RM_KEEP * UAC_NCH / 2u; i; i--)
+            *h++ = *f++;
     }
     rm.wp = wp;
     UAC_SYNC();
@@ -3110,7 +3109,8 @@ static UAC_RAMFN void uac_mc_job(uint32_t n)
  * the job steers by; the block cleared for the app */
 static __attribute__((noinline)) void uac_render_start(void)
 {
-    uint32_t i, c;
+    uint32_t i;
+    uint64_t *b = (uint64_t *)(void *)ua_mblk[0];
     uac.feed = uac.alt && usb.config && uac.flowing;
     if (!uac.feed) {
         uac.go = 0;
@@ -3122,9 +3122,13 @@ static __attribute__((noinline)) void uac_render_start(void)
     }
     UAC_SYNC();
     rm.fill = ua_fill(ua_w, ua_r);
-    for (i = 0; i < HALF_FRAMES; i++)
-        for (c = 0; c < UAC_NCH; c++)
-            ua_mblk[i][c] = 0;
+    _Static_assert(HALF_FRAMES * UAC_NCH * 2u % 32u == 0u, "the block in whole cache lines");
+    for (i = HALF_FRAMES * UAC_NCH / 16u; i; i--) {     /* (four channels a store: a sample at a time took 1% of the block) */
+        *b++ = 0;
+        *b++ = 0;
+        *b++ = 0;
+        *b++ = 0;
+    }
 }
 
 /* every channel of the frame off frames into the render's block (1 and 2 the master's, the app's to give), the frames
@@ -3919,14 +3923,25 @@ static uint32_t uac_packet(uint8_t *d, uint32_t wide)
  * The ring is fed only while the host reads: it often selects alt 1 long before its first IN token,
  * and a recorder may stop reading without going back to alt 0 (a packet waiting > 20 ms). */
 #if FELUCCA_UAC_OUT
+#if UA_MC && defined(FM1_T4_CNT)
+/* polled at 10 kHz too, beside the many channels in: not for 0.4 ms after a packet (the host sends one a frame; early in
+ * the next, it waits in its buffer, the one after it a whole frame away) */
+static uint32_t uo_taken;
+#define UO_QUIET() (FM1_T4_CNT - uo_taken < 400u * FM1_TICKS_PER_US)
+#endif
 #if UA_OUT_PLAIN
 static void uo_service(void)                            /* an EP4 OUT packet into the ring (TIMER5, nested too) */
 {
     uint32_t csr, n, i, w, f;
+#ifdef UO_QUIET
+    if (UO_QUIET())                                     /* (one a frame: the next is not due yet, no read of the SIE) */
+        return;
+#endif
     sie_wr(S_INDEX, 4);
-    csr = sie_rd(S_RXCSR1) | (sie_rd(S_RXCSR2) << 8);
+    csr = sie_rd(S_RXCSR1);
     if (!(csr & 1u))
         return;
+    csr |= sie_rd(S_RXCSR2) << 8;
     n = (sie_rd(S_RXCOUNT1) | (sie_rd(S_RXCOUNT2) << 8)) / 4u;
     if (n > UO_MAXF)
         n = UO_MAXF;
@@ -3943,6 +3958,9 @@ static void uo_service(void)                            /* an EP4 OUT packet int
     }
     uo.pkts++;
     uo.frames += n;
+#ifdef UO_QUIET
+    uo_taken = FM1_T4_CNT;
+#endif
     csr = (csr & ~0x164u) | 0x10u;
     sie_wr(S_RXCSR1, csr & 0xFFu);
     sie_wr(S_RXCSR2, csr >> 8);
@@ -3952,10 +3970,15 @@ static void uo_service(void)                            /* an EP4 OUT packet int
 {
     UO_RING();
     uint32_t csr, n, i, w, f;
+#ifdef UO_QUIET
+    if (UO_QUIET())                                     /* (one a frame: the next is not due yet, no read of the SIE) */
+        return;
+#endif
     sie_wr(S_INDEX, 4);
-    csr = sie_rd(S_RXCSR1) | (sie_rd(S_RXCSR2) << 8);
+    csr = sie_rd(S_RXCSR1);
     if (!(csr & 1u))
         return;
+    csr |= sie_rd(S_RXCSR2) << 8;
 #if FELUCCA_UAC_OUT_24
     n = (sie_rd(S_RXCOUNT1) | (sie_rd(S_RXCOUNT2) << 8)) / (uo.alt == 2u ? 6u : 4u);   /* (alt 2: 3-byte subframes) */
 #else
@@ -4006,6 +4029,9 @@ static void uo_service(void)                            /* an EP4 OUT packet int
     uo.und_pend = 0;
     uo.pkts++;
     uo.frames += n;
+#ifdef UO_QUIET
+    uo_taken = FM1_T4_CNT;
+#endif
     csr = (csr & ~0x164u) | 0x10u;
     sie_wr(S_RXCSR1, csr & 0xFFu);
     sie_wr(S_RXCSR2, csr >> 8);
@@ -4247,6 +4273,14 @@ static void uac_service(void)
 #endif
     if (!usb.up || !usb.config || !uac.alt)
         return;
+#if UA_MC && defined(FM1_T4_CNT)
+    /* polled at 10 kHz, a read of the SIE each time, 3% of the processor: none while the packet cannot be gone yet (44
+     * frames of 10 channels are 587 us on the bus alone, of fewer less) */
+    if (uac.queued && uac.flowing && FM1_T4_CNT - uac.sent_at < 44u * UAC_NCH * 2u * 5u / 8u * FM1_TICKS_PER_US) {
+        uac.wait++;                                     /* (the stall count goes on: a few polls of FELUCCA_UAC_STALL_POLLS) */
+        return;
+    }
+#endif
     sie_wr(S_INDEX, 4);
     csr = sie_rd(S_TXCSR1);
     if (csr & 0x01u) {                                  /* still queued */
@@ -4278,6 +4312,9 @@ static void uac_service(void)
     fm1_usb_ep4_send(ep4tx, n * UA_CH * (uac.alt == 2u ? 3u : 2u));
 #endif
     sie_wr(S_TXCSR1, 0x01);                             /* TxPktRdy (and UnderRun cleared) */
+#if UA_MC && defined(FM1_T4_CNT)
+    uac.sent_at = FM1_T4_CNT;
+#endif
 }
 #endif
 
