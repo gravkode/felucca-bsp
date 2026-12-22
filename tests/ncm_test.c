@@ -34,7 +34,7 @@
 #define TEST_AUDIO (!TEST_CDC)                          /* (a console build has no audio: Optimist's) */
 
 /* ------------------------------------------------------- the SIE model --- */
-static uint8_t regs[5][32], common[16], index_reg, last_read;
+static uint8_t regs[5][32], common[16], index_reg;
 static uint8_t in3[64], in2[64];                        /* the packet queued on EP3 IN, EP2 IN */
 static uint32_t in3_len, in2_len;
 static uint8_t e0_in[256];                              /* what EP0 sent back for the last request */
@@ -53,8 +53,15 @@ static void mock_write(uint32_t r, uint32_t v)
     else
         regs[index_reg][r] = (uint8_t)v;
 }
-static void mock_rd(uint32_t r) { last_read = (uint8_t)r; }
-static uint32_t mock_dt(void) { return last_read < 16 ? common[last_read] : regs[index_reg][last_read]; }
+static uint32_t rd_val, sie_reads;
+static void mock_rd(uint32_t r)
+{
+    rd_val = r < 16 ? common[r] : regs[index_reg][r];
+    sie_reads++;
+    if (r >= 2 && r <= 6)                               /* INTR*: cleared by the read */
+        common[r] = 0;
+}
+static uint32_t mock_dt(void) { return rd_val; }
 static void mock_buf(uint32_t ep, void *p) { (void)ep, (void)p; }
 static void mock_ep4_buf(void *p) { (void)p; }
 static void mock_send(uint32_t ep, void *p, uint32_t n)
@@ -81,6 +88,7 @@ static void mock_nop(void) {}
 static void mock_enable(uint32_t m) { (void)m; }
 static uint32_t mock_one(void) { return 1; }
 static uint32_t mock_zero(void) { return 0; }
+static uint32_t mock_pending(void) { return common[4] != 0; }   /* INTRRX1 (its enables are not modelled) */
 static uint32_t mock_line(void) { return 0; }
 static uint32_t off_calls;
 static void mock_off(void) { off_calls++; }
@@ -107,7 +115,11 @@ static void fm1_delay_ms(uint32_t ms) { (void)ms; }
 #define fm1_usb_host_attach mock_attach
 #define fm1_usb_line mock_line
 #define fm1_usb_sof_take mock_zero
+#define fm1_usb_sie_pending mock_pending
 #define RING_PUBLISH() ((void)0)
+static unsigned t4;                       /* the clock a block's arrival is told in (TIMER4 on the FM-1) */
+#define FM1_T4_CNT t4
+#define FM1_TICKS_PER_US 24u
 #define FELUCCA_NCM 1
 #define FELUCCA_UAC TEST_AUDIO
 #define FELUCCA_UAC_OUT TEST_AUDIO
@@ -151,6 +163,7 @@ static int stalled(void) { return 0; }                  /* (the model keeps no s
 
 /* the computer sends n bytes on EP3 OUT, 64 a packet (ending with a short one unless it ends on a full ncm_rx);
  * the packets the device leaves in the FIFO (NAK) are retried each poll, up to polls_max */
+static void (*serve)(void) = usb_poll;    /* what moves the packets: the poll, or usb_ncm_tick between two of them */
 static uint32_t host_out(const uint8_t *b, uint32_t n, uint32_t polls_max)
 {
     uint32_t off = 0, polls = 0;
@@ -162,13 +175,12 @@ static uint32_t host_out(const uint8_t *b, uint32_t n, uint32_t polls_max)
             regs[3][20] = 1;
             regs[3][22] = (uint8_t)k;
             regs[3][23] = 0;
+            common[S_INTRRX1] |= 0x08;
             if (off == n)
                 zlp = 0;                                /* (that was the zero-length one) */
             off += k;
         }
-        common[S_INTRRX1] = 0x08;
-        usb_poll();
-        common[S_INTRRX1] = 0;
+        serve();
         polls++;
     }
     return off;
@@ -180,7 +192,7 @@ static uint32_t host_in(uint8_t *b, uint32_t cap, uint32_t polls_max)
     uint32_t n = 0, polls;
     for (polls = 0; polls < polls_max; polls++) {
         if (!(regs[3][17] & 1u))                        /* (a packet may wait from an earlier poll: taken first) */
-            usb_poll();
+            serve();
         if (regs[3][17] & 1u) {                         /* a packet queued: taken */
             assert(in3_len <= 64u && n + in3_len <= cap);
             memcpy(b + n, in3, in3_len);
@@ -393,20 +405,52 @@ static void test_blocks(void)
     uint8_t *f;
     /* one datagram */
     n = make_ntb(b, 0, 1, one, 7);
+    t4 = 7;
     assert(host_out(b, n, 40) == n);
     len = usb_ncm_rx(&p);
     assert(len == n && !memcmp(p, b, n));
     got_n = 0;
     assert(ncm_ntb_each(p, len, take, 0) == 1 && got_len[0] == 98 && got[0][0] == 7);
-    /* the next block waits (NAK) while the main loop has this one */
-    n = make_ntb(b, 0, 3, three, 50);
-    assert(host_out(b, n, 4) == 64u && (regs[3][20] & 1u));   /* the first packet taken, the second left in the FIFO */
+    assert(usb_ncm_rx_at() == 7);
+    /* the next ones go behind it while the main loop still has it, each with its own arrival */
+    for (k = 0; k < 3; k++) {
+        n = make_ntb(b, 0, 1, one, 20 + k);
+        t4 = 100 + k;
+        assert(host_out(b, n, 40) == n);
+    }
+    /* .. until one does not fit: it waits (NAK), and moves to the start once they are read */
+    n = make_ntb(b, NCM_RX_MAX, 1, big, 50);
+    t4 = 1000;
+    len = host_out(b, n, 80);
+    assert(len < n && (regs[3][20] & 1u));                  /* (the packet without room left in the FIFO) */
+    t4 = 5000;
+    for (k = 0; k < 4; k++) {
+        assert(usb_ncm_rx(&p) == ncm.rxq[0].n && usb_ncm_rx_at() == (k ? 99 + k : 7));
+        got_n = 0;
+        assert(ncm_ntb_each(p, ncm.rxq[0].n, take, 0) == 1 && got[0][0] == (k ? 19 + k : 7));
+        usb_ncm_rx_done();
+    }
+    assert(!usb_ncm_rx(&p));
+    assert(host_out(b + len, n - len, 80) == n - len);
+    len = usb_ncm_rx(&p);
+    assert(len == n && p == ncm_rx && !memcmp(p, b, n));
+    assert(usb_ncm_rx_at() == 1000);                        /* (its arrival: when it began to wait, not when there was room) */
     usb_ncm_rx_done();
-    assert(host_out(b + 64, n - 64u, 60) == n - 64u);
+    n = make_ntb(b, 0, 3, three, 50);
+    assert(host_out(b, n, 60) == n);
     len = usb_ncm_rx(&p);
     assert(len == n);
     got_n = 0;
     assert(ncm_ntb_each(p, len, take, 0) == 3 && got_len[1] == 590 && got[1][0] == (uint8_t)(50 + 31));
+    usb_ncm_rx_done();
+    /* eight at once, no more */
+    n = make_ntb(b, 0, 1, one, 60);
+    for (k = 0; k < NCM_RX_Q; k++)
+        assert(host_out(b, n, 40) == n);
+    assert(host_out(b, n, 10) == 64u && (regs[3][20] & 1u));
+    for (k = 0; k < NCM_RX_Q; k++, usb_ncm_rx_done())
+        assert(usb_ncm_rx(&p) == n && !memcmp(p, b, n));
+    assert(!usb_ncm_rx(&p) && host_out(b + 64, n - 64u, 40) == n - 64u && usb_ncm_rx(&p) == n && !memcmp(p, b, n));
     usb_ncm_rx_done();
     /* the whole 2048 bytes, no short packet: the block ends when ncm_rx is full */
     n = make_ntb(b, NCM_RX_MAX, 1, big, 3);
@@ -422,9 +466,7 @@ static void test_blocks(void)
     assert(host_out(b, 2100, 80) == 2100u && (regs[3][20] & 1u));   /* (the tail waits in the FIFO, NAKed) */
     assert((len = usb_ncm_rx(&p)) == NCM_RX_MAX && ncm_ntb_each(p, len, take, 0) == -1);
     usb_ncm_rx_done();
-    common[S_INTRRX1] = 0x08;
     usb_poll();
-    common[S_INTRRX1] = 0;
     assert((len = usb_ncm_rx(&p)) == 52u && ncm_ntb_each(p, len, take, 0) == -1);
     usb_ncm_rx_done();
     n = make_ntb(b, 0, 1, one, 9);
@@ -470,6 +512,39 @@ static void test_blocks(void)
     assert(n >= NCM_OUT_HDR + FELUCCA_NCM_TX_MAX && ncm_ntb_each(back, n, take, 0) == 1);
     host_in(back, sizeof back, 4);
     printf("NCM blocks to the computer: OK\n");
+
+    /* between two polls (usb_ncm_tick: a render holds the poll up): both ways; what else the tick read of INTRRX1 is
+     * the poll's, and a tick with nothing to do asks the SIE nothing */
+    serve = usb_ncm_tick;
+    n = make_ntb(b, 0, 3, three, 70);
+    assert(host_out(b, n, 60) == n);
+    common[S_INTRRX1] = 0x0A;
+    usb_ncm_tick();
+    assert(!common[S_INTRRX1] && usb_rx_seen == 0x02u);
+    k = sie_reads;
+    usb_ncm_tick();
+    assert(sie_reads == k);
+    usb_poll();
+    assert(!usb_rx_seen);
+    assert(usb_ncm_rx(&p) == n && !memcmp(p, b, n));
+    usb_ncm_rx_done();
+    assert(!usb_ncm_rx(&p));
+    f = usb_ncm_tx_frame();
+    memset(f, 0x33, 300);
+    assert(usb_ncm_tx_send(300));
+    n = host_in(back, sizeof back, 40);
+    assert(n == NCM_OUT_HDR + 300u && ncm_ntb_each(back, n, take, 0) == 1);
+    host_in(back, sizeof back, 4);
+    assert(usb_ncm_tx_frame());
+    /* .. and nothing while the link is down */
+    request(0x01, 0x0B, 0, NCM_IF + 1u, 0);
+    regs[3][20] = 1, common[S_INTRRX1] = 0x08;
+    usb_ncm_tick();
+    assert(regs[3][20] & 1u);
+    regs[3][20] = 0, common[S_INTRRX1] = 0;
+    request(0x01, 0x0B, 1, NCM_IF + 1u, 0);
+    serve = usb_poll;
+    printf("NCM packets between two polls: OK\n");
 
     /* alt 0: the link down, nothing goes out; a bus reset forgets it all */
     request(0x01, 0x0B, 0, NCM_IF + 1u, 0);

@@ -313,6 +313,7 @@ static struct {
 #define FELUCCA_NCM_DEFAULT (!FELUCCA_CDC && !NCM_DROPS_OUT)   /* (nothing to give way: always) */
 #endif
 #define NCM_RX_MAX 2048u                         /* dwNtbOutMaxSize: the least NCM 1.0 allows */
+#define NCM_RX_Q 8u                              /* small blocks waiting in it at once (a power of two) */
 #define NCM_IN_MAX 2048u                         /* dwNtbInMaxSize offered: ours are never larger (ncm_tx) */
 #define NCM_TX_N (NCM_OUT_HDR + FELUCCA_NCM_TX_MAX + 1u)   /* (+1: a block a multiple of 64 gets a pad byte, no ZLP) */
 #define NCM_BPS 12000000u                        /* full speed, told the computer once the data interface is on */
@@ -327,10 +328,17 @@ static struct {
     volatile uint8_t alt;        /* the data interface's alt setting: 1 frames flow */
     uint8_t e0_rx;               /* SET_NTB_INPUT_SIZE's data stage pending */
     uint8_t rx_pend;             /* EP3 OUT packet seen, not yet taken (the last block still the main loop's) */
-    volatile uint8_t rx_full;    /* a whole block in ncm_rx, the main loop's until usb_ncm_rx_done */
+    volatile uint8_t rx_wr, rx_rd;   /* the whole blocks in ncm_rx: the poll counts them in, usb_ncm_rx_done out */
     uint8_t note;                /* notifications still to send: 2 the speed, then 1 connected */
     uint16_t seq;                /* the blocks sent's sequence */
-    volatile uint32_t rx_n;      /* the block's bytes in ncm_rx */
+    struct {
+        uint16_t off, n;         /* where in ncm_rx, its bytes */
+        uint32_t at;             /* when it came (FM1_T4_CNT; 0 where there is none): whole, or its first packet if that
+                                  * had to wait for room */
+    } rxq[NCM_RX_Q];
+    uint32_t rx_off, rx_n;       /* the block coming in: where it begins, its bytes so far */
+    uint32_t wait_at;            /* a packet waits in the FIFO for room, seen at */
+    uint8_t rx_waits;            /* .. there is one */
     volatile uint32_t tx_n;      /* the block in ncm_tx going out (0: free) */
     uint32_t tx_off;             /* .. its bytes sent */
     uint32_t in_max;             /* the host's SET_NTB_INPUT_SIZE (what it takes at most) */
@@ -1630,17 +1638,17 @@ static void msc_config(void)                            /* disk mode's SET_CONFI
 #endif
 
 #if FELUCCA_NCM
-/* a configuration, the link down (alt 0), a bus reset: nothing in flight. A whole block the main loop holds (rx_full)
- * stays its own until usb_ncm_rx_done: the main loop may be reading it right now, so it is neither cleared nor written
- * over (its frames are old, not torn); only a block still coming in is dropped */
+/* a configuration, the link down (alt 0), a bus reset: nothing in flight. The whole blocks stay the main loop's until
+ * usb_ncm_rx_done: it may be reading one right now, so they are neither cleared nor written over (their frames are old,
+ * not torn); only a block still coming in is dropped */
 static void ncm_reset(void)
 {
     ncm.alt = 0;
     ncm.e0_rx = 0;
     ncm.rx_pend = 0;
     ncm.note = 0;
-    if (!ncm.rx_full)
-        ncm.rx_n = 0;
+    ncm.rx_n = 0;
+    ncm.rx_waits = 0;
     ncm.tx_off = 0;
     ncm.in_max = NCM_IN_MAX;                            /* (NCM 1.0: the host's input size holds until alt 0 again) */
     ncm.seq = 0;
@@ -2307,12 +2315,15 @@ static int usb_midi_out_ready(void)
     return usb.config;
 }
 
+#if FELUCCA_MIDI_STAMP || FELUCCA_NCM
+static uint8_t usb_rx_seen;                             /* INTRRX1's bits read between two polls, for the next one */
+#endif
 #if FELUCCA_MIDI_STAMP
 /* the peek (FELUCCA_MIDI_STAMP, above): one SIE read and a store a tick. INTRRX1 clears on read, so what it held goes
  * to the poll in usb_rx_seen. It runs in the same interrupt as usb_poll, never inside it (INDEX is not touched), and
  * only while the poll would read the endpoint (a host configured us, not the USB host) */
 static uint32_t ep1_t, usb_peek_t;
-static uint8_t ep1_seen, usb_rx_seen;
+static uint8_t ep1_seen;
 static void usb_midi_peek(uint32_t t)
 {
     uint32_t ir;
@@ -2661,37 +2672,58 @@ static void ep3_tx(void)                                /* <= 63 bytes per packe
 #endif
 
 #if FELUCCA_NCM
-/* EP3 OUT: a block's packets into ncm_rx; a short packet ends the transfer (and one that fills ncm_rx: a host pads a
- * block to dwNtbOutMaxSize instead of a zero-length packet), and the block is the main loop's until usb_ncm_rx_done.
- * Meanwhile the next packet waits in the FIFO (NAK) */
+/* EP3 OUT: a block's packets into ncm_rx; a short packet ends the transfer (and one that fills NCM_RX_MAX: a host pads
+ * a block to dwNtbOutMaxSize instead of a zero-length packet), and the block is the main loop's until usb_ncm_rx_done.
+ * The next one goes behind it while there is room: a computer kept waiting (NAK) holds its next frames back, and the
+ * time they arrive at then says nothing of when they were sent (Ableton Link's round trips). A block that outgrows the
+ * room behind the others waits for them to be read, then moves to the start: any block of NCM_RX_MAX fits there.
+ * It runs in the audio render at times (usb_ncm_tick): as few SIE round trips as do */
 static void ncm_ep3_rx(void)
 {
-    uint32_t csr, n, i;
+    uint32_t csr, n, i, held = (uint8_t)(ncm.rx_wr - ncm.rx_rd);
     sie_wr(S_INDEX, 3);
-    csr = sie_rd(S_RXCSR1) | (sie_rd(S_RXCSR2) << 8);
+    csr = sie_rd(S_RXCSR1);
     if (!(csr & 1u)) {
         ncm.rx_pend = 0;
         return;
     }
-    if (ncm.rx_full)
+    if (held ? held == NCM_RX_Q || ncm.rx_off + ncm.rx_n + 64u > NCM_RX_MAX : 0u) {
+#ifdef FM1_T4_CNT
+        if (!ncm.rx_waits)
+            ncm.wait_at = FM1_T4_CNT;
+        ncm.rx_waits = 1;
+#endif
         return;                                         /* rx_pend stays: retried next poll */
+    }
     ncm.rx_pend = 0;
-    n = sie_rd(S_RXCOUNT1) | (sie_rd(S_RXCOUNT2) << 8);
+    if (!held && ncm.rx_off) {                          /* all read: from the start again, with what came of this one */
+        for (i = 0; i < ncm.rx_n; i++)
+            ncm_rx[i] = ncm_rx[ncm.rx_off + i];
+        ncm.rx_off = 0;
+    }
+    n = sie_rd(S_RXCOUNT1);                             /* (64 at most: no RXCOUNT2) */
     if (n > 64u)
         n = 64u;
     fm1_usb_rx_sync();
     for (i = 0; i < n; i++)                             /* (rx_n is a multiple of 64 below NCM_RX_MAX here: it fits) */
-        ncm_rx[ncm.rx_n + i] = ep3rx[i];
+        ncm_rx[ncm.rx_off + ncm.rx_n + i] = ep3rx[i];
     ncm.rx_n += n;
-    csr = (csr & ~0x164u) | 0x10u;
-    sie_wr(S_RXCSR1, csr & 0xFFu);
-    sie_wr(S_RXCSR2, csr >> 8);
+    sie_wr(S_RXCSR1, (csr & ~0x64u) | 0x10u);           /* (RXCSR2, the endpoint's mode, stays as it is) */
     if (n == 64u && ncm.rx_n < NCM_RX_MAX)
         return;                                         /* more of this block to come */
     if (!ncm.rx_n)
         return;                                         /* a lone zero-length packet */
+    i = ncm.rx_wr & (NCM_RX_Q - 1u);
+    ncm.rxq[i].off = (uint16_t)ncm.rx_off;
+    ncm.rxq[i].n = (uint16_t)ncm.rx_n;
+#ifdef FM1_T4_CNT
+    ncm.rxq[i].at = ncm.rx_waits ? ncm.wait_at : FM1_T4_CNT;
+    ncm.rx_waits = 0;
+#endif
     RING_PUBLISH();
-    ncm.rx_full = 1;
+    ncm.rx_wr++;
+    ncm.rx_off = (ncm.rx_off + ncm.rx_n + 3u) & ~3u;
+    ncm.rx_n = 0;
     ncm.rx_blocks++;
 }
 
@@ -4383,6 +4415,37 @@ static __attribute__((unused)) int usb_midi_rt(uint32_t pkt)
 }
 #endif
 
+#if FELUCCA_NCM
+/* the adapter's packets between two polls: call it from the poll's own interrupt
+ *  - outside an audio render, at every tick faster than the poll while usb_ncm_busy (a frame half in or half out);
+ *  - in a render, where the poll itself waits, only while the app sets usb_ncm_fast: then at the poll's rate, and at every
+ *    tick while busy. A packet takes ~15 us of the render.
+ * What needs it is a measured round trip (Ableton Link's): a frame takes three packets; one a poll, and none during a
+ * render, made that 2..11 ms each way beside a full pattern, where a computer's own is 0.3 ms: the peers' clocks were
+ * wrong by half the difference. It touches EP3 alone (INDEX set first, as every user does). INTRRX1 clears on read: what
+ * else it held is the poll's (usb_rx_seen) */
+static volatile uint8_t usb_ncm_fast;
+static inline uint32_t usb_ncm_busy(void) { return ncm.tx_n | ncm.rx_n; }
+static void usb_ncm_tick(void)
+{
+    if (!usb.up || !usb.config || !usb_ncm_on || !ncm.alt)
+        return;
+#if FELUCCA_MIDI_STAMP
+    if (!ep1_seen)                                      /* (else the peek leaves INTRRX1 to the poll: a MIDI packet waits) */
+#endif
+        if (fm1_usb_sie_pending())
+            usb_rx_seen |= (uint8_t)sie_rd(S_INTRRX1);
+    if (usb_rx_seen & 0x08u) {
+        usb_rx_seen &= (uint8_t)~0x08u;
+        ncm.rx_pend = 1;
+    }
+    if (ncm.rx_pend)
+        ncm_ep3_rx();
+    if (ncm.tx_n)
+        ncm_ep3_tx();
+}
+#endif
+
 static void usb_poll(void)                              /* TIMER5 ISR, 2 kHz */
 {
     uint32_t iu, it, ir;
@@ -4428,8 +4491,8 @@ static void usb_poll(void)                              /* TIMER5 ISR, 2 kHz */
     it = sie_rd(S_INTRTX1);                             /* EP0..7 only: skipping INTR*2 saves */
     ir = sie_rd(S_INTRRX1);                             /* 2 SIE round trips per poll */
 #endif
-#if FELUCCA_MIDI_STAMP
-    ir |= usb_rx_seen;                                  /* (what the peeks read since the last poll) */
+#if FELUCCA_MIDI_STAMP || FELUCCA_NCM
+    ir |= usb_rx_seen;                                  /* (what the ticks read since the last poll) */
     usb_rx_seen = 0;
 #endif
     if (iu & 0x01u) {                                   /* suspend: the bus went idle */
@@ -4657,20 +4720,24 @@ static void usb_ncm_set_mac(const uint8_t mac[6])
 }
 /* the link is up: the computer configured the device and turned the data interface on */
 static int usb_ncm_ready(void) { return usb_ncm_on && usb.up && usb.config == 1u && ncm.alt; }
-/* the block the computer sent, whole (its length; 0: none waiting). The next is taken only after usb_ncm_rx_done */
+/* the oldest block the computer sent, whole (its length; 0: none waiting), until usb_ncm_rx_done */
 static uint32_t usb_ncm_rx(const uint8_t **p)
 {
-    if (!ncm.rx_full)
+    uint32_t i = ncm.rx_rd & (NCM_RX_Q - 1u);
+    if (ncm.rx_wr == ncm.rx_rd)
         return 0;
     RING_PUBLISH();
-    *p = ncm_rx;
-    return ncm.rx_n;
+    *p = ncm_rx + ncm.rxq[i].off;
+    return ncm.rxq[i].n;
 }
+/* when that block arrived (fm1_ticks's count, to the USB poll's 0.1 ms): the main loop may read it many ms later, and
+ * what measures a round trip (Ableton Link) needs the arrival */
+static __attribute__((unused)) uint32_t usb_ncm_rx_at(void) { return ncm.rxq[ncm.rx_rd & (NCM_RX_Q - 1u)].at; }
 static void usb_ncm_rx_done(void)
 {
-    ncm.rx_n = 0;
     RING_PUBLISH();
-    ncm.rx_full = 0;
+    if (ncm.rx_wr != ncm.rx_rd)
+        ncm.rx_rd++;
 }
 /* where the next frame to the computer is written (FELUCCA_NCM_TX_MAX bytes at most), 0 while the last block is still
  * going out or the link is down; then usb_ncm_tx_send(its length) */

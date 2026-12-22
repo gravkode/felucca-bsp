@@ -18,6 +18,8 @@
  *                          isochronous mode is TXCSR2 bit 6 through the SIE (usb.c)
  *   fm1_usb_ep_enable(m)   CON0 &= ~(m << 19), m = bit per endpoint
  *   fm1_usb_sof_take()     SOF pending -> clear, 1
+ *   fm1_usb_sie_pending()  CON0 bit 14: an INTR* bit whose INTR*E is set stands (cleared by reading INTR*), without a
+ *                          round trip to the SIE
  *   fm1_usb_host_attach(ep0) / fm1_usb_line()   host PHY setup / D+ and D- levels
  * No IRQ: everything is polled (usb_poll from the TIMER5 ISR). */
 #pragma once
@@ -144,3 +146,4 @@ FM1_INLINE uint32_t fm1_usb_sof_take(void)
     FM1_USB_CON0 |= 1u << 12;
     return 1;
 }
+FM1_INLINE uint32_t fm1_usb_sie_pending(void) { return (FM1_USB_CON0 >> 14) & 1u; }
