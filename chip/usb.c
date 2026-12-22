@@ -3924,10 +3924,10 @@ static uint32_t uac_packet(uint8_t *d, uint32_t wide)
  * and a recorder may stop reading without going back to alt 0 (a packet waiting > 20 ms). */
 #if FELUCCA_UAC_OUT
 #if UA_MC && defined(FM1_T4_CNT)
-/* polled at 10 kHz too, beside the many channels in: not for 0.4 ms after a packet (the host sends one a frame; early in
+/* polled at 10 kHz too, beside the many channels in: not for 0.8 ms after a packet (the host sends one a frame; early in
  * the next, it waits in its buffer, the one after it a whole frame away) */
 static uint32_t uo_taken;
-#define UO_QUIET() (FM1_T4_CNT - uo_taken < 400u * FM1_TICKS_PER_US)
+#define UO_QUIET() (FM1_T4_CNT - uo_taken < 800u * FM1_TICKS_PER_US)
 #endif
 #if UA_OUT_PLAIN
 static void uo_service(void)                            /* an EP4 OUT packet into the ring (TIMER5, nested too) */
@@ -4274,9 +4274,10 @@ static void uac_service(void)
     if (!usb.up || !usb.config || !uac.alt)
         return;
 #if UA_MC && defined(FM1_T4_CNT)
-    /* polled at 10 kHz, a read of the SIE each time, 3% of the processor: none while the packet cannot be gone yet (44
-     * frames of 10 channels are 587 us on the bus alone, of fewer less) */
-    if (uac.queued && uac.flowing && FM1_T4_CNT - uac.sent_at < 44u * UAC_NCH * 2u * 5u / 8u * FM1_TICKS_PER_US) {
+    /* polled at 10 kHz, a read of the SIE each time, 3% of the processor: none until the packet can be gone. The host takes
+     * one a frame, at about the same place in it, and this one was queued just after the last went; found late, it still
+     * leaves most of a frame to queue the next (and the lateness goes: 150 us a frame) */
+    if (uac.queued && uac.flowing && FM1_T4_CNT - uac.sent_at < 850u * FM1_TICKS_PER_US) {
         uac.wait++;                                     /* (the stall count goes on: a few polls of FELUCCA_UAC_STALL_POLLS) */
         return;
     }
